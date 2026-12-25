@@ -9,6 +9,9 @@ services:
     environment:
       SEARXNG_BASE_URL: http://127.0.0.1:8888/
       SEARXNG_SECRET: ${SEARXNG_SECRET:?Set SEARXNG_SECRET in .env}
+      HTTP_PROXY: ${SEARXNG_PROXY:-}
+      HTTPS_PROXY: ${SEARXNG_PROXY:-}
+      NO_PROXY: localhost,127.0.0.1,::1,searxng
     volumes:
       - ./searxng/config:/etc/searxng
       - searxng-cache:/var/cache/searxng

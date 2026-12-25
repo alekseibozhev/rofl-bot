@@ -169,6 +169,21 @@ class RetrievalTests(unittest.TestCase):
         factory.assert_called_once_with('93.184.216.34', 80, timeout=2)
         self.assertEqual(connection.request.call_args.kwargs['headers']['Host'], 'example.org')
 
+    def test_reader_tunnels_public_fqdn_via_proxy_when_local_dns_fails(self):
+        connection = Mock()
+        with patch('retrieval.socket.getaddrinfo', side_effect=socket.gaierror('blocked')), \
+             patch('retrieval.getproxies', return_value={'http': 'http://192.168.1.1:7897'}), \
+             patch('retrieval.proxy_bypass', return_value=False), \
+             patch('retrieval.http.client.HTTPConnection', return_value=connection):
+            retrieval.open_public('http://www.youtube.com/oembed', 2)
+        connection.set_tunnel.assert_called_once_with('www.youtube.com', 80, headers={})
+        # Internal / single-label hostnames are still rejected even with a proxy
+        with patch('retrieval.socket.getaddrinfo', side_effect=socket.gaierror('blocked')), \
+             patch('retrieval.getproxies', return_value={'http': 'http://192.168.1.1:7897'}), \
+             patch('retrieval.proxy_bypass', return_value=False), \
+             self.assertRaises(RuntimeError):
+            retrieval.open_public('http://searxng/search', 2)
+
     def test_redirect_to_private_address_is_rejected(self):
         connection = Mock()
         redirect = http_fixture('', status=302, headers='Location: http://127.0.0.1/secret\r\n')
@@ -190,10 +205,74 @@ class RetrievalTests(unittest.TestCase):
         with patch('retrieval.open_public', side_effect=redirects), self.assertRaises(RuntimeError):
             retrieval.read_url('https://example.org')
 
-    def test_reader_rejects_binary_and_compressed_content(self):
-        for content_type, headers in [('application/pdf', ''), ('text/html', 'Content-Encoding: gzip\r\n')]:
-            with patch('retrieval.open_public', return_value=(Mock(), http_fixture('x', content_type=content_type, headers=headers))), self.assertRaises(RuntimeError):
+    def test_reader_rejects_binary_and_unsupported_compressed_content(self):
+        for content_type, headers in [('application/pdf', ''), ('text/html', 'Content-Encoding: br\r\n'),
+                                      ('text/html', 'Content-Encoding: gzip\r\n')]:
+            with patch('retrieval.open_public', return_value=(Mock(), http_fixture('not-gzip', content_type=content_type, headers=headers))), self.assertRaises(RuntimeError):
                 retrieval.read_url('https://example.org')
+
+    def test_reader_decompresses_gzip_and_deflate(self):
+        import gzip as gz
+        import zlib
+        html_doc = '<html><head><title>Сжатая</title></head><body><main><p>Привет мир</p></main></body></html>'
+        for enc, payload in [('gzip', gz.compress(html_doc.encode())), ('deflate', zlib.compress(html_doc.encode()))]:
+            resp = http_fixture(payload, headers=f'Content-Encoding: {enc}\r\n')
+            with self.subTest(enc=enc), patch('retrieval.open_public', return_value=(Mock(), resp)):
+                result = retrieval.read_url('https://example.org/gz')
+            self.assertEqual(result['title'], 'Сжатая')
+            self.assertEqual(result['text'], 'Привет мир')
+
+    def test_reader_extracts_opengraph_and_ld_json_fallback(self):
+        spa = ('<html><head>'
+               '<meta property="og:title" content="OG Заголовок">'
+               '<meta property="og:description" content="Краткое описание страницы">'
+               '<script type="application/ld+json">{"@type":"Article","articleBody":"Полный текст статьи из JSON-LD."}</script>'
+               '</head><body><div id="root"></div></body></html>')
+        with patch('retrieval.open_public', return_value=(Mock(), http_fixture(spa))):
+            result = retrieval.read_url('https://example.org/spa')
+        self.assertEqual(result['title'], 'OG Заголовок')
+        self.assertIn('Краткое описание страницы', result['text'])
+        self.assertIn('Полный текст статьи из JSON-LD.', result['text'])
+
+    def test_reader_normalizes_public_telegram_post_url(self):
+        seen = []
+        resp = http_fixture('<div class="tgme_widget_message_text">Пост из канала</div>')
+        def fake_open(url, timeout, **kwargs):
+            seen.append(url)
+            return Mock(), resp
+        with patch('retrieval.open_public', side_effect=fake_open):
+            result = retrieval.read_url('https://t.me/somechannel/12345')
+        self.assertEqual(seen, ['https://t.me/somechannel/12345?embed=1'])
+        self.assertEqual(result['text'], 'Пост из канала')
+
+    def test_reader_uses_youtube_oembed(self):
+        payload = json.dumps({'title': 'PoE 2 Showcase', 'author_name': 'Alex'})
+        with patch('retrieval.open_public', return_value=(Mock(), http_fixture(payload, content_type='application/json'))) as op:
+            result = retrieval.read_url('https://www.youtube.com/watch?v=dQw4w9WgXcQ')
+        self.assertIn('youtube.com/oembed', op.call_args.args[0])
+        self.assertEqual(result['title'], 'PoE 2 Showcase')
+        self.assertIn('Alex', result['text'])
+
+    def test_reader_uses_reddit_oauth_when_configured_and_explains_403_otherwise(self):
+        retrieval._REDDIT_TOKEN.update({'token': None, 'expires': 0.0})
+        token_resp = http_fixture(json.dumps({'access_token': 'tok123', 'expires_in': 3600}), content_type='application/json')
+        post_resp = http_fixture(json.dumps([
+            {'data': {'children': [{'data': {'subreddit_name_prefixed': 'r/test', 'title': 'Meme post',
+                                             'author': 'alice', 'score': 42, 'selftext': 'Body text'}}]}},
+            {'data': {'children': [{'kind': 't1', 'data': {'author': 'bob', 'score': 10, 'body': 'Top comment'}}]}},
+        ]), content_type='application/json')
+        with patch.dict(os.environ, {'REDDIT_CLIENT_ID': 'cid', 'REDDIT_CLIENT_SECRET': 'csec'}), \
+             patch('retrieval.open_public', side_effect=[(Mock(), token_resp), (Mock(), post_resp)]):
+            result = retrieval.read_url('https://www.reddit.com/r/test/comments/abc123/meme_post/')
+        self.assertEqual(result['title'], '[r/test] Meme post')
+        self.assertIn('Body text', result['text'])
+        self.assertIn('Top comment', result['text'])
+
+        with patch.dict(os.environ, {'REDDIT_CLIENT_ID': '', 'REDDIT_CLIENT_SECRET': ''}), \
+             patch('retrieval.open_public', return_value=(Mock(), http_fixture('blocked', status=403))):
+            with self.assertRaises(RuntimeError) as ctx:
+                retrieval.read_url('https://www.reddit.com/r/test/s/xyz')
+        self.assertIn('Reddit OAuth API', str(ctx.exception))
 
     def test_model_generation_has_no_paid_web_plugin_and_omits_tools_when_none(self):
         b = bot.Bot.__new__(bot.Bot)
