@@ -371,6 +371,27 @@ class AgentLoopTests(unittest.TestCase):
         _, trace_ext_text = self.b.agent_reply(ext_text, 41, live=False)
         self.assertEqual(trace_ext_text['images'], [])
 
+    def test_tool_errors_are_recorded_as_error_in_trace(self):
+        self.store(1, 'рофл, открой ссылку https://example.org/403')
+        msg = {'chat': {'id': -100, 'type': 'supergroup'}, 'message_id': 1, 'date': int(time.time()),
+               'from': {'id': 7, 'first_name': 'Вася'}, 'text': 'рофл, открой ссылку https://example.org/403'}
+        steps = [
+            {'role': 'assistant', 'content': None, 'tool_calls': [
+                tc('c1', 'read_url', {'url': 'https://example.org/403'}),
+                tc('c2', 'web_search', {'query': 'тест'}),
+            ]},
+            {'role': 'assistant', 'content': 'Не открылось, сайт закрыт.'},
+        ]
+        self.b.chat_step = Mock(side_effect=steps)
+        with patch('retrieval.read_url', side_effect=RuntimeError('Страница вернула HTTP 403')), \
+             patch('retrieval.search', return_value={'results': [], 'error': 'поисковики не ответили'}):
+            with self.assertLogs('bot', level='WARNING') as logs:
+                answer, trace = self.b.agent_reply(msg, 1, live=False)
+        self.assertIn('Не открылось', answer)
+        self.assertEqual([(t['tool'], t['status']) for t in trace['tools']],
+                         [('read_url', 'error'), ('web_search', 'error')])
+        self.assertTrue(any('agent.tool_error' in line for line in logs.output))
+
 
 if __name__ == '__main__':
     unittest.main()

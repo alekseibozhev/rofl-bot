@@ -44,9 +44,11 @@ class Store:
                     'receipt': json.loads(row[2]) if row[2] else None}
 
     def stage(self, key, event, payload):
+        now = time.time()
         with self.db:
             self.db.execute('INSERT OR IGNORE INTO telegram_outbox (chat,topic,event,payload,created) VALUES (?,?,?,?,?)',
-                            (*key, event, json.dumps(payload, ensure_ascii=False), time.time()))
+                            (*key, event, json.dumps(payload, ensure_ascii=False), now))
+            self.db.execute("DELETE FROM telegram_outbox WHERE status='done' AND created<?", (now - 30 * 86400,))
         return self.outgoing(key, event)
 
     def status(self, key, event, status, receipt=None):
@@ -63,3 +65,8 @@ class Store:
     def ready(self):
         return [self.outgoing((chat, topic), event) for chat, topic, event in self.db.execute(
             "SELECT chat,topic,event FROM telegram_outbox WHERE status IN ('pending','delivered') ORDER BY created")]
+
+    def unknown(self):
+        return [{'chat': chat, 'topic': topic, 'event': event, 'created': created}
+                for chat, topic, event, created in self.db.execute(
+                    "SELECT chat,topic,event,created FROM telegram_outbox WHERE status='unknown' ORDER BY created")]

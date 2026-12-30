@@ -171,6 +171,17 @@ def typing(send, every=4.0):
         stop.set()
 
 
+def _safe_net_error(exc):
+    """Compact network error reason without leaking URLs or Telegram bot tokens."""
+    reason = exc.reason if isinstance(exc, URLError) else exc
+    name = type(reason).__name__
+    detail = str(reason)
+    detail = re.sub(r'https?://\S+', '<url>', detail)
+    detail = re.sub(r'/bot[^/\s]+', '/bot<redacted>', detail)
+    detail = ' '.join(detail.split())[:120]
+    return f'{name}: {detail}' if detail and detail != name else name
+
+
 def fetch(request, timeout=60, direct=False):
     """Fetch bytes without leaking token-bearing URLs in errors."""
     open_url = build_opener(ProxyHandler({})).open if direct else urlopen
@@ -179,8 +190,8 @@ def fetch(request, timeout=60, direct=False):
             return response.read()
     except HTTPError as exc:
         raise RuntimeError(f'HTTP {exc.code}') from None
-    except (URLError, TimeoutError, OSError):
-        raise RuntimeError('Сеть недоступна или превышено время ожидания') from None
+    except (URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f'Сеть недоступна или превышено время ожидания ({_safe_net_error(exc)})') from None
 
 
 def post(url, payload, timeout=60, direct=False, headers=None):
@@ -269,6 +280,9 @@ def clip(text, limit):
 
 def clean_prefix(text):
     """Strip a leaked transcript speaker header without altering legitimate prose."""
+    text = re.sub(
+        r'\A\s*(?:Ответ Рофла:\s*)?\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}\s*·\s*#\d+\s*·\s*Рофл(?: → #\d+)?\s*\n+',
+        '', text, count=1)
     return re.sub(
         r'\A\s*(?:(?:Время сообщения:\s*\d{4}-\d{2}-\d{2}T[\d:.+\-Z]+\s*)|'
         r'(?:\[\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}\]\s*))?'
@@ -409,8 +423,6 @@ class History:
             chat INTEGER, topic INTEGER, id INTEGER, role TEXT, content TEXT,
             date REAL, reply_to INTEGER, raw TEXT, PRIMARY KEY (chat, topic, id))''')
         self.db.execute('CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value INTEGER)')
-        self.db.execute('''CREATE TABLE IF NOT EXISTS people (
-            chat INTEGER, username TEXT, name TEXT, PRIMARY KEY (chat, username))''')
         self.db.execute('''CREATE TABLE IF NOT EXISTS replies (
             chat INTEGER, topic INTEGER, id INTEGER, PRIMARY KEY (chat, topic, id))''')
         self.db.execute('''CREATE TABLE IF NOT EXISTS answers (
@@ -420,34 +432,7 @@ class History:
             chat INTEGER, id INTEGER, user INTEGER, emoji TEXT, date REAL, PRIMARY KEY (chat, id, user))''')
         self.db.execute('''CREATE TABLE IF NOT EXISTS tool_cache (
             kind TEXT, key TEXT, value TEXT, expires REAL, updated REAL, PRIMARY KEY (kind, key))''')
-        self.untag()
         self.delivery = delivery.Store(self.db)
-
-    def untag(self):
-        fixed = 0
-        with self.db:
-            for chat, topic, id_, trace in self.db.execute('''SELECT chat, topic, id, trace FROM answers
-                    WHERE id IS NOT NULL AND json_extract(trace, '$.tagged') IS NOT NULL''').fetchall():
-                line = ' '.join(f'@{user}' for user in json.loads(trace)['tagged']) + '\n'
-                for table, where in (('answers', 'chat=? AND id=?'),
-                                     ('messages', "chat=? AND topic=? AND id=? AND role='assistant'")):
-                    keys = (chat, id_) if table == 'answers' else (chat, topic, id_)
-                    fixed += self.db.execute(f'''UPDATE {table} SET content=substr(content, ?) WHERE {where}
-                        AND substr(content, 1, ?) = ?''', (len(line) + 1, *keys, len(line), line)).rowcount
-        return fixed
-
-    def remember(self, chat, *people):
-        with self.db:
-            for person in people:
-                name = person_label(person)
-                if person.get('username') and not name.startswith('@') and not person.get('is_bot'):
-                    self.db.execute('INSERT OR REPLACE INTO people VALUES (?, ?, ?)',
-                                    (chat, person['username'].lower(), name))
-
-    def answer(self, chat, message_id):
-        return self.db.execute('SELECT topic, content FROM answers WHERE chat=? AND id=?',
-                               (chat, message_id)).fetchone() or self.db.execute(
-            "SELECT topic, content FROM messages WHERE chat=? AND id=? AND role='assistant'", (chat, message_id)).fetchone()
 
     def replied(self, key, message_id):
         return self.db.execute('SELECT 1 FROM replies WHERE chat=? AND topic=? AND id=?',
@@ -657,50 +642,53 @@ class History:
             (*key, before, at)).fetchall()
         rows = msg_rows + [row for row in ans_rows if row[0] not in seen_ids]
         rows.sort(key=lambda r: (r[5], r[0]))
-        messages, ranked = [], []
+        parsed, ranked = [], []
         matched_any = set()
         for i, (id_, role, content, raw, reply_to, date) in enumerate(rows):
             if raw:
                 source = json.loads(raw)
                 body = (source.get('text') or source.get('caption') or '') + ' ' + ((source.get('quote') or {}).get('text') or '')
-                author = author_label(sender_of(source))
-                text = render(raw, me_id)
             else:
+                source = None
                 body = text_of(content or '')
-                author = 'Рофл'
-                text = 'Рофл: ' + body
             words = re.findall(r'\w+', normalize(body))
             hit_terms = [term for term, stem in stems
                          if any(word.startswith(stem) for word in words)]
             matched_any.update(hit_terms)
             score = len(hit_terms)
-            messages.append({
-                'id': id_, 'role': role, 'reply_to': reply_to,
-                'author': author,
-                'date': datetime.datetime.fromtimestamp(date).isoformat(), 'text': text,
-            })
+            parsed.append((id_, role, content, source, reply_to, date))
             if score:
                 ranked.append((score, date, id_, i))
         missing_terms = [t for t in terms if t not in matched_any]
         hits = [i for _, _, _, i in sorted(ranked, reverse=True)[:limit]]
-        by_id = {m['id']: i for i, m in enumerate(messages)}
+        by_id = {row[0]: i for i, row in enumerate(parsed)}
         chosen = set(hits)
         for i in hits:
-            for j in (by_id.get(messages[i]['reply_to']), i - 1, i + 1):
-                if j is not None and 0 <= j < len(messages) and len(chosen) < 20:
+            for j in (by_id.get(parsed[i][4]), i - 1, i + 1):
+                if j is not None and 0 <= j < len(parsed) and len(chosen) < 20:
                     chosen.add(j)
         results = []
         for i in sorted(chosen):
-            m = messages[i]
+            id_, role, content, source, reply_to, date = parsed[i]
+            if source is not None:
+                author = author_label(sender_of(source))
+                text = message_content(source, me_id=me_id)
+            else:
+                author = 'Рофл'
+                text = 'Рофл: ' + text_of(content or '')
             start = 0
-            if i in hits and len(m['text']) > 500:
-                match = next((word for word in re.finditer(r'\w+', normalize(m['text']))
+            if i in hits and len(text) > 500:
+                match = next((word for word in re.finditer(r'\w+', normalize(text))
                               if any(word[0].startswith(stem) for _, stem in stems)), None)
                 start = max(0, match.start() - 100) if match else 0
-            results.append({**m, 'text': m['text'][start:start + 500],
-                            'truncated': len(m['text']) > 500, 'match': i in hits})
+            results.append({
+                'id': id_, 'role': role, 'reply_to': reply_to, 'author': author,
+                'date': datetime.datetime.fromtimestamp(date).isoformat(),
+                'text': text[start:start + 500],
+                'truncated': len(text) > 500, 'match': i in hits,
+            })
         return {
-            'query': query, 'matched_ids': [messages[i]['id'] for i in hits],
+            'query': query, 'matched_ids': [parsed[i][0] for i in hits],
             'total_matches': len(ranked), 'messages': results,
             'searched_messages': len(rows), 'missing_terms': missing_terms,
             'note': 'Поиск только по всей сохранённой истории этого чата.',
@@ -862,9 +850,26 @@ class Bot:
             raise RuntimeError('Telegram отклонил typing')
 
     def ask_ollama(self, messages, temperature=1.0):
+        prepared = []
+        for msg in messages:
+            content = msg.get('content')
+            if isinstance(content, list):
+                text = ''.join(part.get('text', '') for part in content if part.get('type') == 'text')
+                imgs = []
+                for part in content:
+                    if part.get('type') == 'image_url':
+                        url = (part.get('image_url') or {}).get('url', '')
+                        if ';base64,' in url:
+                            imgs.append(url.split(';base64,', 1)[1])
+                entry = {'role': msg['role'], 'content': text}
+                if imgs:
+                    entry['images'] = imgs
+                prepared.append(entry)
+            else:
+                prepared.append(msg)
         result = post(self.ollama_url + '/api/chat', {
             'model': self.model,
-            'messages': messages,
+            'messages': prepared,
             'stream': False,
             'think': False,
             'options': {'temperature': temperature, 'min_p': 0.05, 'repeat_penalty': 1.15,
@@ -985,9 +990,7 @@ class Bot:
             return None
         if command and command[1] != 'rofl':
             return command[1] if fresh and command[1] in ('start', 'help', 'reset') else None
-        sender = sender_of(message)
         reply = message.get('reply_to_message') or {}
-        self.history.remember(chat['id'], sender, reply.get('from') or {})
         if (reply.get('message_id') and reply.get('from', {}).get('id') != self.me['id']
                 and (reply.get('text') or reply.get('caption') or reply.get('sticker')
                      or any(reply.get(k) for k, _ in MEDIA))):
@@ -1126,60 +1129,65 @@ class Bot:
 
         return images, source_ids
 
-    def execute_tool(self, name, args, message, through, now):
+    def _execute_tool_with_status(self, name, args, message, through, now):
         key = (message['chat']['id'], topic_of(message))
         if not isinstance(args, dict):
-            return 'Ошибка аргументов: ожидается JSON-объект.'
+            return 'Ошибка аргументов: ожидается JSON-объект.', True
         try:
             if name == 'read_chat':
                 before_id = args.get('before_id')
                 if before_id is not None and type(before_id) is not int:
-                    return 'before_id должен быть целым числом.'
+                    return 'before_id должен быть целым числом.', True
                 limit = 20 if args.get('limit') is None else args.get('limit')
                 data = self.history.read_before(key, before_id, through, limit=limit, max_chars=self.max_tool_output)
-                return clip(chat_context.format_read_chat(data), self.max_tool_output)
+                return clip(chat_context.format_read_chat(data), self.max_tool_output), False
             if name == 'search_chat':
                 data = self.history.lookup(key, args.get('query'), through, now,
                                            self.me['id'], 5 if args.get('limit') is None else args.get('limit'))
-                return clip(chat_context.format_search_chat(data), self.max_tool_output)
+                return clip(chat_context.format_search_chat(data), self.max_tool_output), False
             if name == 'web_search':
                 query = args.get('query')
                 if not isinstance(query, str) or not query.strip():
-                    return 'Не задан поисковый запрос.'
+                    return 'Не задан поисковый запрос.', True
                 q = query.strip()[:300]
                 cache = getattr(self, 'history', None)
                 if cache is not None and (cached := cache.cache_get('web_search', q)) is not None:
                     LOG.info('agent.cache_hit chat=%s tool=web_search chars=%s', key[0], len(cached))
-                    return cached
+                    return cached, False
                 data = retrieval.search(q)
+                is_error = isinstance(data, dict) and bool(data.get('error'))
                 out = clip(chat_context.format_web_search(data), self.max_tool_output)
-                if cache is not None and isinstance(data, dict) and data.get('results') and not data.get('error'):
+                if cache is not None and isinstance(data, dict) and data.get('results') and not is_error:
                     cache.cache_put('web_search', q, out, self.search_cache_ttl)
-                return out
+                return out, is_error
             if name == 'read_url':
                 url = args.get('url')
                 if not isinstance(url, str) or not url.strip():
-                    return 'Не задан URL страницы.'
+                    return 'Не задан URL страницы.', True
                 u = url.strip()
                 cache = getattr(self, 'history', None)
                 if cache is not None and (cached := cache.cache_get('read_url', u)) is not None:
                     LOG.info('agent.cache_hit chat=%s tool=read_url chars=%s', key[0], len(cached))
-                    return cached
+                    return cached, False
                 data = retrieval.read_url(u)
+                is_error = isinstance(data, dict) and bool(data.get('error'))
                 out = clip(chat_context.format_read_url(data), self.max_tool_output)
-                if cache is not None and isinstance(data, dict) and data.get('text') and not data.get('error'):
+                if cache is not None and isinstance(data, dict) and data.get('text') and not is_error:
                     cache.cache_put('read_url', u, out, self.page_cache_ttl)
-                return out
+                return out, is_error
             if name == 'news':
                 query = args.get('query')
                 if query is not None and not isinstance(query, str):
-                    return 'query должен быть строкой.'
+                    return 'query должен быть строкой.', True
                 q = query.strip()[:200] if isinstance(query, str) and query.strip() else None
                 found = headlines(q)[:12] if q else headlines(None)[:6] + headlines(POLITICS)[:6]
-                return clip(chat_context.format_news(found), self.max_tool_output)
-            return f'Неизвестный инструмент: {name}'
+                return clip(chat_context.format_news(found), self.max_tool_output), False
+            return f'Неизвестный инструмент: {name}', True
         except (ValueError, TypeError, RuntimeError) as exc:
-            return f'Ошибка инструмента {name}: {exc}'
+            return f'Ошибка инструмента {name}: {exc}', True
+
+    def execute_tool(self, name, args, message, through, now):
+        return self._execute_tool_with_status(name, args, message, through, now)[0]
 
     def agent_reply(self, message, through, live=True, date=None, extra=()):
         key = (message['chat']['id'], topic_of(message))
@@ -1286,9 +1294,13 @@ class Bot:
                             else:
                                 seen_calls.add((name, canonical))
                                 calls_made += 1
-                                result = self.execute_tool(name, args, message, through, now)
-                                tool_trace.append({'tool': name, 'status': 'ok', 'result_chars': len(result)})
-                                LOG.info('agent.tool chat=%s tool=%s chars=%s', key[0], name, len(result))
+                                result, is_error = self._execute_tool_with_status(name, args, message, through, now)
+                                status = 'error' if is_error else 'ok'
+                                tool_trace.append({'tool': name, 'status': status, 'result_chars': len(result)})
+                                if is_error:
+                                    LOG.warning('agent.tool_error chat=%s tool=%s error=%s', key[0], name, clip(result, 160))
+                                else:
+                                    LOG.info('agent.tool chat=%s tool=%s chars=%s', key[0], name, len(result))
                         messages.append({'role': 'tool', 'tool_call_id': tc_id, 'content': result})
                     if calls_made >= self.max_tool_calls:
                         break
@@ -1378,7 +1390,14 @@ class Bot:
                 self.history.delivery.status(key, event, 'sending')
                 try:
                     markup = telegram_html(answer)
-                    sent = self.send(key, target, markup or answer, parse_mode='HTML' if markup else None)
+                    try:
+                        sent = self.send(key, target, markup or answer, parse_mode='HTML' if markup else None)
+                    except RuntimeError as exc:
+                        if markup and 'код 400' in str(exc):
+                            LOG.warning('telegram.html_fallback chat=%s event=%s error=%s', key[0], event, exc)
+                            sent = self.send(key, target, answer)
+                        else:
+                            raise
                     receipt = {'message_id': sent['message_id'], 'date': sent.get('date', time.time())}
                 except BaseException:
                     self.history.delivery.status(key, event, 'unknown')
@@ -1533,8 +1552,13 @@ if __name__ == '__main__':
             sys.exit()
         if '--day' in sys.argv or '--state' in sys.argv:
             history = History(data_path('history.sqlite3'))
+            unknown = [{'chat': u['chat'], 'topic': u['topic'], 'event': u['event'],
+                        'created': datetime.datetime.fromtimestamp(u['created']).isoformat(timespec='seconds')}
+                       for u in history.delivery.unknown()]
             queues = {'inbox_pending': history.db.execute('SELECT count(*) FROM telegram_inbox WHERE done=0').fetchone()[0],
                       'outbox': dict(history.db.execute('SELECT status,count(*) FROM telegram_outbox GROUP BY status').fetchall())}
+            if unknown:
+                queues['outbox_unknown'] = unknown
             print(json.dumps({'delivery': queues}, ensure_ascii=False, indent=2))
             sys.exit()
         read_only = '--read-only' in sys.argv or os.environ.get('READ_ONLY', '').lower() in ('1', 'true', 'yes')

@@ -8,8 +8,6 @@ __pycache__
 *.log.*
 data
 history.sqlite3*
-jev
 searxng
 *.md
 test_*.py
-eval_prompts.py

@@ -104,15 +104,32 @@ class BotTests(unittest.TestCase):
         self.b.handle(self.message('бот, ну так когда?'))
         self.assertIn('пятницу', self.prompt())
 
-    def test_untag_cleans_legacy_prefixed_answers_once(self):
-        key, line = (-100123, 0), '@antoha_gs @oxgrb\n'
-        for id_, content, trace in ((2, line + 'подъём', {'tagged': ['antoha_gs', 'oxgrb']}),
-                                    (4, '@oxgrb\nне тот', {'tagged': ['antoha_gs']}),
-                                    (6, '@antoha_gs\nсам', None)):
-            self.b.history.add(key, id_, 'assistant', content, time.time(), id_ - 1)
-            self.b.history.record(key, id_, id_ - 1, time.time(), content, {}, trace)
-        self.assertEqual(self.b.history.untag(), 2)
-        self.assertEqual(self.b.history.untag(), 0)
+    def test_fetch_error_reports_reason_without_leaking_token(self):
+        from urllib.error import URLError
+        secret_url = 'https://api.telegram.org/bot123456:SECRET_TOKEN/getUpdates'
+        err = URLError(TimeoutError(f'timed out talking to {secret_url}'))
+        with patch('bot.urlopen', side_effect=err):
+            with self.assertRaises(RuntimeError) as ctx:
+                bot.fetch(secret_url)
+        msg = str(ctx.exception)
+        self.assertIn('TimeoutError', msg)
+        self.assertNotIn('SECRET_TOKEN', msg)
+        self.assertNotIn('123456', msg)
+
+    def test_ask_ollama_converts_multimodal_images(self):
+        self.b.openrouter = False
+        self.b.ollama_url = 'http://localhost:11434'
+        self.b.model = 'test'
+        msgs = [{'role': 'user', 'content': [
+            {'type': 'text', 'text': 'что на фото?'},
+            {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,QUJD'}},
+        ]}]
+        with patch('bot.post', return_value={'message': {'content': 'Кот'}}) as post:
+            ans, _ = self.b.ask_ollama(msgs)
+        self.assertEqual(ans, 'Кот')
+        sent = post.call_args.args[1]['messages'][0]
+        self.assertEqual(sent['content'], 'что на фото?')
+        self.assertEqual(sent['images'], ['QUJD'])
 
     def test_collect_polls_until_quiet_and_keeps_what_arrived_on_failure(self):
         first, late = [{'update_id': 1}], [{'update_id': 2}]
@@ -200,6 +217,8 @@ class TelegramFormattingTests(unittest.TestCase):
     def test_clean_prefix_strips_leaked_header(self):
         self.assertEqual(bot.clean_prefix('[12] Рофл: ну привет'), 'ну привет')
         self.assertEqual(bot.clean_prefix('Рофл → Вася: сам дурак'), 'сам дурак')
+        self.assertEqual(bot.clean_prefix('Ответ Рофла: 30.12.2026 15:00 · #123 · Рофл → #120\nну да'), 'ну да')
+        self.assertEqual(bot.clean_prefix('30.12.2026 15:00 · #123 · Рофл\nну да'), 'ну да')
         self.assertEqual(bot.clean_prefix('обычный текст'), 'обычный текст')
 
     def test_data_path_uses_env_dir_when_set(self):

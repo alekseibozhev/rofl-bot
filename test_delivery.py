@@ -32,6 +32,11 @@ class DeliveryTests(unittest.TestCase):
         self.b.history.db.close()
         self.b.history = bot.History(self.path)
 
+    def stored_answer(self, chat, message_id):
+        row = self.b.history.db.execute(
+            'SELECT content FROM answers WHERE chat=? AND id=?', (chat, message_id)).fetchone()
+        return row[0] if row else None
+
     def stage_input(self):
         self.b.history.delivery.enqueue([self.update])
         return self.b.history.delivery.pending()
@@ -87,7 +92,7 @@ class DeliveryTests(unittest.TestCase):
         self.b.process_updates(self.b.history.delivery.pending())
         self.b.chat_step.assert_called_once()
         self.b.api.assert_called_once()
-        self.assertEqual(self.b.history.answer(-1, 100)[1], 'Готовый ответ')
+        self.assertEqual(self.stored_answer(-1, 100), 'Готовый ответ')
 
     def test_receipt_survives_failure_to_record_history_without_resending(self):
         with patch.object(self.b.history, 'add', side_effect=RuntimeError('disk')):
@@ -142,7 +147,7 @@ class DeliveryTests(unittest.TestCase):
         self.b.chat_step.side_effect = writer
         self.b.process_updates(self.stage_input())
         self.assertTrue(self.b.stopping)
-        self.assertEqual(self.b.history.answer(-1, 100)[1], 'Ответ после сигнала')
+        self.assertEqual(self.stored_answer(-1, 100), 'Ответ после сигнала')
         self.assertEqual(self.b.history.delivery.pending(), [])
 
     def test_followups_remain_pending_when_the_primary_generation_fails(self):
@@ -175,6 +180,36 @@ class DeliveryTests(unittest.TestCase):
         self.b.dispatch(self.b.history.delivery.outgoing((-1, 0), 'request:1'))
         self.b.api.assert_not_called()
         self.assertEqual(self.b.history.delivery.outgoing((-1, 0), 'request:1')['status'], 'pending')
+
+    def test_html_400_falls_back_to_plain_text(self):
+        calls = []
+
+        def api(method, **kwargs):
+            calls.append(kwargs)
+            if kwargs.get('parse_mode') == 'HTML':
+                raise RuntimeError('Telegram sendMessage: код 400')
+            return {'message_id': 101, 'date': time.time()}
+
+        self.b.api.side_effect = api
+        with self.assertLogs('bot', level='WARNING'):
+            self.b.deliver(self.message, '**жирный** текст', {'target': 1}, request=1)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]['parse_mode'], 'HTML')
+        self.assertNotIn('parse_mode', calls[1])
+        self.assertEqual(calls[1]['text'], '**жирный** текст')
+        self.assertEqual(self.b.history.delivery.outgoing((-1, 0), 'request:1')['status'], 'done')
+
+    def test_outbox_prunes_old_done_rows_and_keeps_unknown(self):
+        old = time.time() - 40 * 86400
+        with self.b.history.db:
+            self.b.history.db.execute(
+                "INSERT INTO telegram_outbox VALUES (-1,0,'request:1','{}','done',NULL,?)", (old,))
+            self.b.history.db.execute(
+                "INSERT INTO telegram_outbox VALUES (-1,0,'request:2','{}','unknown',NULL,?)", (old,))
+        self.b.history.delivery.stage((-1, 0), 'request:3', {'answer': 'new'})
+        self.assertIsNone(self.b.history.delivery.outgoing((-1, 0), 'request:1'))
+        self.assertIsNotNone(self.b.history.delivery.outgoing((-1, 0), 'request:2'))
+        self.assertEqual([u['event'] for u in self.b.history.delivery.unknown()], ['request:2'])
 
 
 if __name__ == '__main__':
